@@ -45,16 +45,19 @@ pub fn closeSignalPipe() void {
     lib_posix.close(fds[1]);
 }
 
-pub fn drainSignalPipe() error{ Sighup, Sigint, Sigterm }!void {
+/// True when SIGUSR1 was among the signals drained.
+pub fn drainSignalPipe() error{ Sighup, Sigint, Sigterm }!bool {
     var b: [16]u8 = undefined;
+    var usr1 = false;
     while (true) {
-        const n = lib_posix.read(sig_pipe[0], &b) catch return;
-        if (n == 0) return;
+        const n = lib_posix.read(sig_pipe[0], &b) catch return usr1;
+        if (n == 0) return usr1;
         for (b[0..n]) |sig| {
             switch (sig) {
                 @backingInt(lib_posix.SIG.HUP) => return error.Sighup,
                 @backingInt(lib_posix.SIG.INT) => return error.Sigint,
                 @backingInt(lib_posix.SIG.TERM) => return error.Sigterm,
+                @backingInt(lib_posix.SIG.USR1) => usr1 = true,
                 else => {},
             }
         }

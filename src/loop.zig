@@ -36,6 +36,8 @@ pub fn clientLoop(client_sock_fd: i32, env_str: []const u8) !ClientResult {
     signal.installWakeHandler(@backingInt(lib_posix.SIG.TERM));
     signal.installWakeHandler(@backingInt(lib_posix.SIG.HUP));
     signal.installWakeHandler(@backingInt(lib_posix.SIG.INT));
+    // SIGUSR1: this client's window was chosen, so it takes the lead
+    signal.installWakeHandler(@backingInt(lib_posix.SIG.USR1));
 
     // Make socket non-blocking to avoid blocking on writes
     var sock_flags = try lib_posix.fcntl(client_sock_fd, lib_posix.F.GETFL, 0);
@@ -107,12 +109,12 @@ pub fn clientLoop(client_sock_fd: i32, env_str: []const u8) !ClientResult {
         _ = try lib_posix.poll(poll_fds.items, -1);
 
         if (poll_fds.items[2].revents & lib_posix.POLL.IN != 0) {
-            try signal.drainSignalPipe();
+            const lead = try signal.drainSignalPipe();
             const next_size = ipc.getTerminalSize(lib_posix.STDOUT_FILENO);
             try ipc.appendMessage(
                 gpa,
                 &sock_write_buf,
-                .Resize,
+                if (lead) .Lead else .Resize,
                 std.mem.asBytes(&next_size),
             );
         }
@@ -307,7 +309,7 @@ fn daemonLoop(daemon: *Daemon, gpa: std.mem.Allocator, io: std.Io, server_sock_f
         _ = try lib_posix.poll(poll_fds.items, -1);
 
         if (poll_fds.items[2].revents & lib_posix.POLL.IN != 0) {
-            signal.drainSignalPipe() catch {};
+            _ = signal.drainSignalPipe() catch {};
             std.log.info(
                 "SIGTERM received, shutting down gracefully session={s}",
                 .{daemon.session_name},
@@ -487,6 +489,7 @@ fn daemonLoop(daemon: *Daemon, gpa: std.mem.Allocator, io: std.Io, server_sock_f
                         .Init => try daemon.handleInit(gpa, client, pty_fd, &term, msg.payload),
                         .Switch => try daemon.handleSwitch(gpa, msg.payload),
                         .Resize => try daemon.handleResize(gpa, client, pty_fd, &term, msg.payload),
+                        .Lead => try daemon.handleLead(gpa, client, pty_fd, &term, msg.payload),
                         .Detach => {
                             daemon.handleDetach(gpa, client, i);
                             break :clients_loop;
@@ -1046,6 +1049,22 @@ pub const Daemon = struct {
 
             std.log.debug("init resize rows={d} cols={d}", .{ resize.rows, resize.cols });
         }
+    }
+
+    /// A client asked for the lead because its window was chosen: it takes it without typing,
+    /// and gets the screen again at its size, as on attach, so the program repaints for it.
+    pub fn handleLead(
+        self: *Daemon,
+        gpa: std.mem.Allocator,
+        client: *Client,
+        pty_fd: i32,
+        term: *ghostty_vt.Terminal,
+        payload: []const u8,
+    ) !void {
+        if (!client.is_terminal) return;
+        std.log.info("client takes the lead client_fd={d}", .{client.socket_fd});
+        self.leader_client_fd = client.socket_fd;
+        try self.handleInit(gpa, client, pty_fd, term, payload);
     }
 
     pub fn handleResize(
