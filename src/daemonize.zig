@@ -72,6 +72,8 @@ fn exec(sesh_name: []const u8, cmd: Cmd) !noreturn {
         0,
     );
     _ = cross.putenv(session_env.ptr);
+    // Asked for by the client that started the session, not by anything run in it.
+    _ = cross.unsetenv("ZMX_REPORT_SIZE");
 
     if (cross.getenv("TERM")) |term_env| {
         if (std.mem.eql(u8, std.mem.span(term_env), "dumb")) {

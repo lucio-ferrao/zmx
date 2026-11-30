@@ -34,6 +34,11 @@ pub const Tag = enum(u8) {
     /// From a `zmx attach` client: make me the leader, at this size. Payload
     /// is `Resize`. Sent when the client gets SIGUSR1 (its window was chosen).
     Lead = 23,
+    /// From the daemon to its `zmx attach` clients: the session's size. Payload
+    /// is `Resize`. Sent on attach, before the screen, and to every client when
+    /// the leader changes it, so a client that is not the leader can lay the
+    /// screen out at the size the program writes for.
+    Size = 24,
     Unsupported = 255,
     // Non-exhaustive: this enum comes off the wire via bytesToValue and
     // @enumFromInt, so out-of-range values are representable
@@ -360,7 +365,7 @@ test "Tag wire values are frozen" {
         .{ Tag.LabelSet, 15 }, .{ Tag.LabelClear, 16 },   .{ Tag.LabelData, 17 },
         .{ Tag.Send, 18 },     .{ Tag.EnvGet, 19 },       .{ Tag.EnvSet, 20 },
         .{ Tag.EnvData, 21 },  .{ Tag.Capture, 22 },      .{ Tag.Lead, 23 },
-        .{ Tag.Unsupported, 255 },
+        .{ Tag.Size, 24 },     .{ Tag.Unsupported, 255 },
     }) |p| try std.testing.expectEqual(@as(u8, p[1]), @backingInt(p[0]));
 }
 

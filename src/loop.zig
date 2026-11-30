@@ -75,6 +75,9 @@ pub fn clientLoop(client_sock_fd: i32, env_str: []const u8) !ClientResult {
     defer _ = lib_posix.fcntl(stdin_fd, lib_posix.F.SETFL, stdin_orig_flags) catch {};
 
     const detach_key_disabled = util.isDetachKeyDisabled();
+    // A terminal that can lay out a session larger or smaller than itself (the
+    // Termarchy) asks for the session's size, which comes in a private OSC.
+    const report_size = lib_posix.getenv("ZMX_REPORT_SIZE") != null;
 
     while (true) {
         poll_fds.clearRetainingCapacity();
@@ -166,6 +169,14 @@ pub fn clientLoop(client_sock_fd: i32, env_str: []const u8) !ClientResult {
                     .Output => {
                         if (msg.payload.len > 0) {
                             try stdout_buf.appendSlice(gpa, msg.payload);
+                        }
+                    },
+                    .Size => {
+                        if (report_size and msg.payload.len == @sizeOf(ipc.Resize)) {
+                            const session_size = std.mem.bytesToValue(ipc.Resize, msg.payload);
+                            var osc: [32]u8 = undefined;
+                            const seq = try std.fmt.bufPrint(&osc, "\x1b]{d};{d};{d}\x07", .{ util.SIZE_OSC, session_size.cols, session_size.rows });
+                            try stdout_buf.appendSlice(gpa, seq);
                         }
                     },
                     .Resize => {
@@ -510,7 +521,7 @@ fn daemonLoop(daemon: *Daemon, gpa: std.mem.Allocator, io: std.Io, server_sock_f
                         .History => try daemon.handleHistory(gpa, client, &term, msg.payload),
                         .Capture => try daemon.handleCapture(gpa, client, &term, msg.payload),
                         .Run => try daemon.handleRun(gpa, io, client, msg.payload),
-                        .Ack, .TaskComplete, .LabelData, .EnvData, .Unsupported => {},
+                        .Ack, .TaskComplete, .LabelData, .EnvData, .Size, .Unsupported => {},
                         .Write => try daemon.handleWrite(gpa, client, msg.payload),
                         _ => {
                             std.log.warn(
@@ -677,6 +688,19 @@ pub const Daemon = struct {
         term.flags.shell_redraws_prompt = .false;
         defer term.flags.shell_redraws_prompt = saved;
         try term.resize(gpa, .{ .cols = cols, .rows = rows });
+    }
+
+    /// Tells a client the session's size (`.Size`), ahead of whatever is queued after it.
+    fn sendSize(gpa: std.mem.Allocator, client: *Client, size: ipc.Resize) !void {
+        try ipc.appendMessage(gpa, &client.write_buf, .Size, std.mem.asBytes(&size));
+        client.has_pending_output = true;
+    }
+
+    /// Tells every attached client the session's new size.
+    fn broadcastSize(self: *Daemon, gpa: std.mem.Allocator, size: ipc.Resize) !void {
+        for (self.clients.items) |client| {
+            if (client.is_terminal) try sendSize(gpa, client, size);
+        }
     }
 
     /// True while a client that sent .Init (a real `zmx attach`) is connected.
@@ -1008,6 +1032,14 @@ pub const Daemon = struct {
             try resizeTerm(gpa, term, resize.cols, resize.rows);
         }
 
+        // The size goes ahead of the screen: a client that is not the leader lays
+        // the screen out at the session's size, not at its own.
+        if (is_leader) {
+            try self.broadcastSize(gpa, resize);
+        } else {
+            try sendSize(gpa, client, .{ .cols = @intCast(term.cols), .rows = @intCast(term.rows) });
+        }
+
         if (self.has_pty_output) {
             const cursor = &term.screens.active.cursor;
             std.log.debug(
@@ -1086,6 +1118,7 @@ pub const Daemon = struct {
         var ws = resize.winsize();
         _ = cross.ioctl(pty_fd, cross.TIOCSWINSZ, &ws);
         try resizeTerm(gpa, term, resize.cols, resize.rows);
+        try self.broadcastSize(gpa, resize);
         std.log.debug("resize rows={d} cols={d}", .{ resize.rows, resize.cols });
     }
 
@@ -1509,6 +1542,63 @@ test "hasTerminalClient follows attach, detach and detach-all" {
     daemon.handleDetachAll(alloc);
     try std.testing.expect(!daemon.hasTerminalClient());
     try std.testing.expectEqual(@as(?i32, null), daemon.leader_client_fd);
+}
+
+/// The payload of the first `.Size` message queued in `buf`, if any.
+fn firstSize(buf: []const u8) ?ipc.Resize {
+    var rest = buf;
+    while (rest.len >= @sizeOf(ipc.Header)) {
+        const header = std.mem.bytesToValue(ipc.Header, rest[0..@sizeOf(ipc.Header)]);
+        const end = @sizeOf(ipc.Header) + header.len;
+        if (header.tag == .Size) return std.mem.bytesToValue(ipc.Resize, rest[@sizeOf(ipc.Header)..end]);
+        rest = rest[end..];
+    }
+    return null;
+}
+
+test "clients are told the session's size on attach and when the leader resizes it" {
+    const alloc = std.testing.allocator;
+    const cfg = Cfg{ .socket_dir = "", .log_dir = "" };
+    var term = try initTerminal(alloc, std.testing.io, .{ .cols = 80, .rows = 24 }, &cfg);
+    defer term.deinit(alloc);
+    var daemon = testDaemon();
+    defer daemon.clients.deinit(alloc);
+    defer daemon.pty_write_buf.deinit(alloc);
+
+    // Real fds (pipes) so Client.deinit's close() is legal; the PTY ioctls on a pipe just fail.
+    const fds = try lib_posix.pipe2(.{});
+    const pty = try lib_posix.pipe2(.{});
+    defer lib_posix.close(pty[0]);
+    defer lib_posix.close(pty[1]);
+    const leader = try testClient(alloc, fds[0], true);
+    const other = try testClient(alloc, fds[1], true);
+    try daemon.clients.append(alloc, leader);
+    try daemon.clients.append(alloc, other);
+    daemon.leader_client_fd = leader.socket_fd;
+
+    // A client that is not the leader gets the session's size, not its own.
+    const small = ipc.Resize{ .cols = 40, .rows = 20 };
+    try daemon.handleInit(alloc, other, pty[1], &term, std.mem.asBytes(&small));
+    const on_attach = firstSize(other.write_buf.items) orelse return error.TestUnexpectedNull;
+    try std.testing.expectEqual(@as(u16, 80), on_attach.cols);
+    try std.testing.expectEqual(@as(u16, 24), on_attach.rows);
+
+    // The leader's new size reaches every client.
+    other.write_buf.clearRetainingCapacity();
+    const big = ipc.Resize{ .cols = 120, .rows = 40 };
+    try daemon.handleResize(alloc, leader, pty[1], &term, std.mem.asBytes(&big));
+    for ([_]*Client{ leader, other }) |client| {
+        const resized = firstSize(client.write_buf.items) orelse return error.TestUnexpectedNull;
+        try std.testing.expectEqual(@as(u16, 120), resized.cols);
+        try std.testing.expectEqual(@as(u16, 40), resized.rows);
+    }
+
+    // A client that is not the leader cannot resize, so nobody hears of its size.
+    leader.write_buf.clearRetainingCapacity();
+    try daemon.handleResize(alloc, other, pty[1], &term, std.mem.asBytes(&small));
+    try std.testing.expectEqual(@as(?ipc.Resize, null), firstSize(leader.write_buf.items));
+
+    daemon.handleDetachAll(alloc);
 }
 
 test "send queues PTY input without changing leader" {
