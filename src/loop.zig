@@ -55,6 +55,11 @@ pub fn clientLoop(client_sock_fd: i32, env_str: []const u8) !ClientResult {
     // Send init message with terminal size (buffered)
     const size = ipc.getTerminalSize(lib_posix.STDOUT_FILENO);
     try ipc.appendMessage(gpa, &sock_write_buf, .Init, std.mem.asBytes(&size));
+    // A client that only shows the session (a tile of the Termarchy's display)
+    // takes the lead as soon as it is attached, as SIGUSR1 makes it.
+    if (lib_posix.getenv("ZMX_LEAD") != null) {
+        try ipc.appendMessage(gpa, &sock_write_buf, .Lead, std.mem.asBytes(&size));
+    }
 
     var poll_fds = try std.ArrayList(lib_posix.pollfd).initCapacity(gpa, 4);
     defer poll_fds.deinit(gpa);
