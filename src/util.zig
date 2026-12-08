@@ -609,6 +609,10 @@ fn modifyOtherMatches(buf: []const u8, expected_key: u32, expected_mods: u32) bo
 /// session's size: `ESC ] 7739 ; <cols> ; <rows> BEL`.
 pub const SIZE_OSC = 7739;
 
+/// Clears the client's terminal, its screen and its history, ahead of the
+/// session's screen sent again as the client takes the lead.
+pub const CLEAR_FOR_SCREEN = "\x1b[H\x1b[2J\x1b[3J";
+
 /// Returns true when the user has opted out of the ctrl+\ detach shortcut
 /// via ZMX_NO_DETACH_KEY, e.g. to free up ctrl+\ for an inner program
 /// like vim, which uses ctrl+\ ctrl+n to escape its own terminal mode.

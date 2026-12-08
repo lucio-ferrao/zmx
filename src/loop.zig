@@ -57,9 +57,19 @@ pub fn clientLoop(client_sock_fd: i32, env_str: []const u8) !ClientResult {
     try ipc.appendMessage(gpa, &sock_write_buf, .Init, std.mem.asBytes(&size));
     // A client that only shows the session (a tile of the Termarchy's display)
     // takes the lead as soon as it is attached, as SIGUSR1 makes it.
-    if (lib_posix.getenv("ZMX_LEAD") != null) {
+    const lead_at_start = lib_posix.getenv("ZMX_LEAD") != null;
+    if (lead_at_start) {
         try ipc.appendMessage(gpa, &sock_write_buf, .Lead, std.mem.asBytes(&size));
     }
+    // Each lead brings the screen again, its history first: the terminal is
+    // cleared of the copy before (screen and history) right ahead of it, or the
+    // history shows twice. A daemon that tells the session's size (`.Size`)
+    // sends it just before the screen; an older one sends the screen alone, so
+    // there the next output after the lead is taken for it. Taking the lead at
+    // start, the screen comes twice in a row: the second output is the lead's.
+    var leads_pending: u32 = 0;
+    var daemon_sizes = false;
+    var outputs: u32 = 0;
 
     var poll_fds = try std.ArrayList(lib_posix.pollfd).initCapacity(gpa, 4);
     defer poll_fds.deinit(gpa);
@@ -118,6 +128,7 @@ pub fn clientLoop(client_sock_fd: i32, env_str: []const u8) !ClientResult {
 
         if (poll_fds.items[2].revents & lib_posix.POLL.IN != 0) {
             const lead = try signal.drainSignalPipe();
+            if (lead) leads_pending += 1;
             const next_size = ipc.getTerminalSize(lib_posix.STDOUT_FILENO);
             try ipc.appendMessage(
                 gpa,
@@ -172,11 +183,23 @@ pub fn clientLoop(client_sock_fd: i32, env_str: []const u8) !ClientResult {
             while (read_buf.next()) |msg| {
                 switch (msg.header.tag) {
                     .Output => {
+                        outputs += 1;
+                        if (lead_at_start and outputs == 2) {
+                            try stdout_buf.appendSlice(gpa, util.CLEAR_FOR_SCREEN);
+                        } else if (!daemon_sizes and leads_pending > 0) {
+                            leads_pending -= 1;
+                            try stdout_buf.appendSlice(gpa, util.CLEAR_FOR_SCREEN);
+                        }
                         if (msg.payload.len > 0) {
                             try stdout_buf.appendSlice(gpa, msg.payload);
                         }
                     },
                     .Size => {
+                        daemon_sizes = true;
+                        if (leads_pending > 0) {
+                            leads_pending -= 1;
+                            try stdout_buf.appendSlice(gpa, util.CLEAR_FOR_SCREEN);
+                        }
                         if (report_size and msg.payload.len == @sizeOf(ipc.Resize)) {
                             const session_size = std.mem.bytesToValue(ipc.Resize, msg.payload);
                             var osc: [32]u8 = undefined;
