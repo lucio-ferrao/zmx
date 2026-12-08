@@ -626,6 +626,10 @@ pub const Daemon = struct {
     // This control which client is the leader.  The leader controls terminal state and
     // cols/rows of session.
     leader_client_fd: ?i32 = null,
+    /// Some client has given the session its size. From then on a session left without a
+    /// leader keeps that size until a client types or asks for the lead: one that only
+    /// attaches or resizes (a phone in a pocket, a window nobody looks at) does not take it.
+    sized: bool = false,
     running: bool = true,
     pid: i32 = undefined,
     command: ?[]const []const u8 = null,
@@ -718,7 +722,8 @@ pub const Daemon = struct {
 
     pub fn closeClient(self: *Daemon, gpa: std.mem.Allocator, client: *Client, i: usize, shutdown_on_last: bool) bool {
         const fd = client.socket_fd;
-        // leader is disconnected, remove ref and let another client claim leader on input
+        // leader is disconnected, remove ref and let another client claim leader on input; the
+        // session keeps its size meanwhile (`sized`)
         if (self.leader_client_fd == client.socket_fd) {
             std.log.info(
                 "unsetting leader session={s} fd={d}",
@@ -907,6 +912,7 @@ pub const Daemon = struct {
     fn setLeader(self: *Daemon, gpa: std.mem.Allocator, client: *Client) !void {
         std.log.info("setting new leader client_fd={d}", .{client.socket_fd});
         self.leader_client_fd = client.socket_fd;
+        self.sized = true;
         // Send a resize message to the client so it can send us back their window size
         // so we can resize the pty and ghostty state.
         try ipc.appendMessage(gpa, &client.write_buf, .Resize, "");
@@ -1021,7 +1027,8 @@ pub const Daemon = struct {
         }
         client.is_terminal = true;
 
-        if (self.leader_client_fd == null) {
+        // only a new session takes the size of whoever attaches
+        if (self.leader_client_fd == null and !self.sized) {
             try self.setLeader(gpa, client);
         }
         const is_leader = self.leader_client_fd == client.socket_fd;
@@ -1101,6 +1108,7 @@ pub const Daemon = struct {
         if (!client.is_terminal) return;
         std.log.info("client takes the lead client_fd={d}", .{client.socket_fd});
         self.leader_client_fd = client.socket_fd;
+        self.sized = true;
         try self.handleInit(gpa, client, pty_fd, term, payload);
     }
 
@@ -1113,7 +1121,7 @@ pub const Daemon = struct {
         payload: []const u8,
     ) !void {
         if (payload.len != @sizeOf(ipc.Resize)) return;
-        if (self.leader_client_fd == null) {
+        if (self.leader_client_fd == null and !self.sized) {
             try self.setLeader(gpa, client);
         }
         // only leader can resize
@@ -1602,6 +1610,46 @@ test "clients are told the session's size on attach and when the leader resizes 
     leader.write_buf.clearRetainingCapacity();
     try daemon.handleResize(alloc, other, pty[1], &term, std.mem.asBytes(&small));
     try std.testing.expectEqual(@as(?ipc.Resize, null), firstSize(leader.write_buf.items));
+
+    daemon.handleDetachAll(alloc);
+}
+
+test "a session left without a leader keeps its size until a client types" {
+    const alloc = std.testing.allocator;
+    const cfg = Cfg{ .socket_dir = "", .log_dir = "" };
+    var term = try initTerminal(alloc, std.testing.io, .{ .cols = 80, .rows = 24 }, &cfg);
+    defer term.deinit(alloc);
+    var daemon = testDaemon();
+    defer daemon.clients.deinit(alloc);
+    defer daemon.pty_write_buf.deinit(alloc);
+
+    // Real fds (pipes) so Client.deinit's close() is legal; the PTY ioctls on a pipe just fail.
+    const fds = try lib_posix.pipe2(.{});
+    const pty = try lib_posix.pipe2(.{});
+    defer lib_posix.close(pty[0]);
+    defer lib_posix.close(pty[1]);
+    const first = try testClient(alloc, fds[0], true);
+    const later = try testClient(alloc, fds[1], true);
+    try daemon.clients.append(alloc, first);
+    try daemon.clients.append(alloc, later);
+
+    // The first client of a new session gives it its size.
+    const wide = ipc.Resize{ .cols = 120, .rows = 40 };
+    try daemon.handleInit(alloc, first, pty[1], &term, std.mem.asBytes(&wide));
+    try std.testing.expectEqual(@as(?i32, first.socket_fd), daemon.leader_client_fd);
+    try std.testing.expect(term.cols == 120);
+
+    // Its leader gone, attaching or resizing makes no other client the leader.
+    _ = daemon.closeClient(alloc, first, 0, false);
+    const narrow = ipc.Resize{ .cols = 46, .rows = 41 };
+    try daemon.handleInit(alloc, later, pty[1], &term, std.mem.asBytes(&narrow));
+    try daemon.handleResize(alloc, later, pty[1], &term, std.mem.asBytes(&narrow));
+    try std.testing.expectEqual(@as(?i32, null), daemon.leader_client_fd);
+    try std.testing.expect(term.cols == 120);
+
+    // Typing does.
+    try daemon.handleInput(alloc, later, "a");
+    try std.testing.expectEqual(@as(?i32, later.socket_fd), daemon.leader_client_fd);
 
     daemon.handleDetachAll(alloc);
 }
