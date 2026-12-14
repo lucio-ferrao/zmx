@@ -616,12 +616,16 @@ pub const Client = struct {
     read_buf: ipc.SocketBuffer,
     write_buf: std.ArrayList(u8),
     env_str: ?[]u8 = null,
+    /// Where the client's input left off, kept between reads (`handleInput`);
+    /// made on the first input.
+    input_parser: ?ghostty_vt.Parser = null,
 
     pub fn deinit(self: *Client, gpa: std.mem.Allocator) void {
         lib_posix.close(self.socket_fd);
         self.read_buf.deinit();
         self.write_buf.deinit(self.alloc);
         if (self.env_str) |s| gpa.free(s);
+        if (self.input_parser) |*p| p.deinit();
     }
 
     fn setEnv(self: *Client, gpa: std.mem.Allocator, env_str: []const u8) !void {
@@ -983,6 +987,11 @@ pub const Daemon = struct {
         // NOTE: for local dev only
         // std.log.debug("buffering pty input data={x}", .{payload});
 
+        // The leader's input goes through its parser too, so that the parser
+        // is where the input left off when the client stops being the leader.
+        if (client.input_parser == null) client.input_parser = ghostty_vt.Parser.init();
+        const typed = terminal.hasUserInput(&client.input_parser.?, payload);
+
         // client is leader, send entire payload (ansi escape codes + text)
         if (self.leader_client_fd == client.socket_fd) {
             self.queuePtyInput(gpa, payload);
@@ -990,7 +999,7 @@ pub const Daemon = struct {
         }
 
         // check if leader needs to be updated by detecting any user input
-        if (util.isUserInput(payload)) {
+        if (typed) {
             try self.setLeader(gpa, client);
             self.queuePtyInput(gpa, payload);
         }

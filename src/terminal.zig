@@ -32,21 +32,33 @@ fn hasPrivateMarker(csi: ghostty_vt.Parser.Action.CSI) bool {
 /// would otherwise make it leader and resize the session to its window.
 pub fn isUserInput(payload: []const u8) bool {
     var parser = ghostty_vt.Parser.init();
+    return hasUserInput(&parser, payload);
+}
+
+/// `isUserInput` with the parser carried from one read of a client to the next.
+/// A reply can arrive split across two reads ("\x1bP>|ghostty 1.3." and then
+/// "137\x1b\\..."); a fresh parser would take the start of the second read for
+/// typed characters. The whole payload goes through `parser`, even after the
+/// answer is known, so that its state is right for the next read.
+pub fn hasUserInput(parser: *ghostty_vt.Parser, payload: []const u8) bool {
+    var result: ?bool = null;
     var i: usize = 0;
     while (i < payload.len) {
-        if (payload[i] == 0x1b and i + 2 < payload.len and payload[i + 1] == '[') {
+        if (parser.state == .ground and payload[i] == 0x1b and i + 2 < payload.len and payload[i + 1] == '[') {
             if (util.parseKittyCsiU(payload[i + 2 ..])) |kitty| {
-                if (kitty.event_type != 3) return true;
+                if (kitty.event_type != 3 and result == null) result = true;
                 i += 2 + kitty.consumed;
                 continue;
             }
         }
 
         const actions = parser.next(payload[i]);
+        i += 1;
+        if (result != null) continue;
         for (actions) |action_opt| {
             const action = action_opt orelse continue;
             switch (action) {
-                .print => return true, // printable characters
+                .print => result = true, // printable characters
                 .csi_dispatch => |csi| {
                     // A reply, not a key: skip it and keep scanning, since a
                     // real keystroke can arrive in the same read.
@@ -57,26 +69,26 @@ pub fn isUserInput(payload: []const u8) bool {
                     // CSI ? flags u is the terminal's reply to a kitty keyboard status
                     // query, not a key press; skip it and keep scanning the payload
                     const status_reply = csi.final == 'u' and csi.intermediates.len > 0 and csi.intermediates[0] == '?';
-                    if (!status_reply and (csi.final == 'u' or csi.final == '~')) return true;
+                    if (!status_reply and (csi.final == 'u' or csi.final == '~')) result = true;
                     // modified arrow keys (e.g., Ctrl+F sends CSI 1;5C in legacy mode)
-                    if (csi.final >= 'A' and csi.final <= 'D' and csi.params.len > 1) return true;
+                    if (csi.final >= 'A' and csi.final <= 'D' and csi.params.len > 1) result = true;
                     // mouse events: CSI M (basic) or CSI < (SGR extended) - EXCLUDE these
                     // only intentional keyboard input should trigger leader switch
-                    if (csi.final == 'M' or csi.final == '<') return false;
+                    if (csi.final == 'M' or csi.final == '<') result = false;
                     // focus events: CSI I (focus in) or CSI O (focus out) - EXCLUDE these
                     // these are automatic terminal events, not user typing
-                    if (csi.final == 'I' or csi.final == 'O') return false;
+                    if (csi.final == 'I' or csi.final == 'O') result = false;
                 },
                 .execute => |code| {
                     // looking for CR, LF, tab, and backspace
-                    if (code == 0x0D or code == 0x0A or code == 0x09 or code == 0x08) return true;
+                    if (code == 0x0D or code == 0x0A or code == 0x09 or code == 0x08) result = true;
                 },
                 else => {},
             }
+            if (result != null) break;
         }
-        i += 1;
     }
-    return false;
+    return result orelse false;
 }
 
 /// Emit the terminal's pwd as OSC 7.
@@ -981,6 +993,28 @@ test "isUserInput: terminal query replies excluded" {
     // XTVERSION + kitty flags + DA1 in one read, as a passive Ghostty
     // client sent it in the wild (it made that viewer the leader).
     try testing.expect(!isUserInput("\x1bP>|ghostty 1.3.2-main+64f5cc175\x1b\\\x1b[?5u\x1b[?62;22;52c"));
+}
+
+test "hasUserInput: a reply split across reads is not typing" {
+    // A passive Termarchy's replies to wassup, cut where they were in the wild:
+    // with a fresh parser per read, "137" and "0/0000" looked like typing.
+    var parser = ghostty_vt.Parser.init();
+    defer parser.deinit();
+    try testing.expect(!hasUserInput(&parser, "\x1bP>|ghostty 1.3."));
+    try testing.expect(!hasUserInput(&parser, "137\x1b\\\x1b[?5u\x1b[?62;22c\x1b]10;rgb:ffff/ffff/ffff\x1b\\\x1b]11;rgb:0000/000"));
+    try testing.expect(!hasUserInput(&parser, "0/0000\x1b\\\x1bP1+r524742=38\x1b\\\x1bP1$r0;38:2::1:2:3m\x1b\\\x1b_Gi=31;OK\x1b\\"));
+    // a key once the reply is over still counts
+    try testing.expect(hasUserInput(&parser, "x"));
+    try testing.expect(hasUserInput(&parser, "\x1b]11;rgb:0000/0000/0000\x1b\\\r"));
+}
+
+test "hasUserInput: reads the whole payload after deciding" {
+    // The key comes first, the reply starts in the same read and ends in the
+    // next: the next read must still be seen as the reply's end.
+    var parser = ghostty_vt.Parser.init();
+    defer parser.deinit();
+    try testing.expect(hasUserInput(&parser, "a\x1b]10;rgb:ff"));
+    try testing.expect(!hasUserInput(&parser, "ff/ffff/ffff\x1b\\"));
 }
 
 test "isUserInput: key after a reply in the same read still counts" {
